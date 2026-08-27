@@ -91,6 +91,9 @@ bool notifyDailyWeather = true;
 float tempSpikeThreshold = 5.0;    // °C/min
 float tempHighLimit = 35.0;        // absolute °C
 int dailyWeatherHour = 8;          // 0-23
+unsigned long lastUpdateCheck = 0;
+const unsigned long UPDATE_INTERVAL = 5000; // Check for messages every 5 seconds
+int lastUpdateId = -1;
 
 // ========== GAS SENSOR ==========
 const float RL_VAL = 10.0;          // change to 1.0 if resistor is 102
@@ -188,6 +191,7 @@ bool requireAuth();
 void startSetupAP();
 void calibrateSensor();
 bool sendTelegramMessage(const String& message);
+int checkTelegramMessages();
 String urlencode(const String& str);
 void fetchWeather();
 void handleRoot();
@@ -519,6 +523,12 @@ void loop() {
 
   // ---- Telegram notifications ----
   if (telegramEnabled && wifiState == CONNECTED && timeSynced) {
+    // Check for incoming messages from user
+    if (now - lastUpdateCheck >= UPDATE_INTERVAL) {
+      lastUpdateCheck = now;
+      checkTelegramMessages();
+    }
+    
     // Gas spike
     if (notifyGasSpike && rapidRiseAlarm) {
       if (now - lastGasAlarmSent > 60000) { // at most once per minute
@@ -665,6 +675,132 @@ bool sendTelegramMessage(const String& message) {
   esp_task_wdt_reset();
   http.end();
   return (httpCode == 200);
+}
+
+int checkTelegramMessages() {
+  if (!telegramEnabled || botToken == "" || chatId == "") return -1;
+  
+  HTTPClient http;
+  String url = "https://api.telegram.org/bot" + botToken + "/getUpdates";
+  
+  // Only fetch updates after the last known update ID
+  String params = "?offset=" + String(lastUpdateId + 1) + "&timeout=1";
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  http.begin(url + params);
+  
+  esp_task_wdt_reset();
+  int httpCode = http.GET();
+  esp_task_wdt_reset();
+  
+  if (httpCode == 200) {
+    String response = http.getString();
+    
+    // Simple JSON parsing to extract message text and update_id
+    int resultStart = response.indexOf("\"result\":");
+    if (resultStart > 0) {
+      int arrayStart = response.indexOf("[", resultStart);
+      int arrayEnd = response.lastIndexOf("]");
+      
+      if (arrayStart > 0 && arrayEnd > arrayStart) {
+        String updatesArray = response.substring(arrayStart, arrayEnd + 1);
+        
+        // Find all update objects in the array
+        int pos = 0;
+        while ((pos = updatesArray.indexOf("{", pos)) != -1) {
+          int objEnd = updatesArray.indexOf("}", pos);
+          if (objEnd < 0) break;
+          
+          String updateObj = updatesArray.substring(pos, objEnd + 1);
+          
+          // Extract update_id
+          int idStart = updateObj.indexOf("\"update_id\":");
+          if (idStart > 0) {
+            int valStart = updateObj.indexOf(":", idStart) + 1;
+            int valEnd = updateObj.indexOf(",", valStart);
+            if (valEnd < 0) valEnd = updateObj.indexOf("}", valStart);
+            int updateId = updateObj.substring(valStart, valEnd).toInt();
+            
+            // Extract message text
+            int msgStart = updateObj.indexOf("\"text\":");
+            if (msgStart > 0) {
+              int txtStart = updateObj.indexOf("\"", msgStart + 7) + 1;
+              int txtEnd = updateObj.lastIndexOf("\"");
+              if (txtEnd > txtStart) {
+                String userText = updateObj.substring(txtStart, txtEnd);
+                
+                // Process the command
+                processTelegramCommand(userText);
+              }
+            }
+            
+            // Update the last processed update ID
+            if (updateId > lastUpdateId) {
+              lastUpdateId = updateId;
+            }
+          }
+          pos = objEnd + 1;
+        }
+      }
+    }
+  }
+  
+  http.end();
+  return httpCode;
+}
+
+void processTelegramCommand(const String& text) {
+  String cmd = text;
+  cmd.trim();
+  cmd.toLowerCase();
+  
+  if (cmd == "/start" || cmd == "/help") {
+    String helpMsg = "🤖 <b>Room Monitor Bot Commands:</b>\n\n";
+    helpMsg += "/status - Get current sensor readings\n";
+    helpMsg += "/temp - Current temperature\n";
+    helpMsg += "/hum - Current humidity\n";
+    helpMsg += "/air - Air quality (CO₂ ppm)\n";
+    helpMsg += "/all - All sensor data\n";
+    helpMsg += "/help - Show this help message";
+    sendTelegramMessage(helpMsg);
+  } 
+  else if (cmd == "/status" || cmd == "/all") {
+    String statusMsg = "📊 <b>Current Sensor Readings</b>\n\n";
+    statusMsg += "🌡️ Temperature: " + String(currentTemp, 1) + "°C\n";
+    statusMsg += "💧 Humidity: " + String(currentHum, 1) + "%\n";
+    statusMsg += "💨 CO₂: " + String(currentPPM, 0) + " ppm\n";
+    if (rapidRiseAlarm) {
+      statusMsg += "\n⚠️ <b>GAS ALERT ACTIVE!</b>";
+    }
+    sendTelegramMessage(statusMsg);
+  }
+  else if (cmd == "/temp") {
+    String tempMsg = "🌡️ <b>Temperature</b>: " + String(currentTemp, 1) + "°C";
+    sendTelegramMessage(tempMsg);
+  }
+  else if (cmd == "/hum") {
+    String humMsg = "💧 <b>Humidity</b>: " + String(currentHum, 1) + "%";
+    sendTelegramMessage(humMsg);
+  }
+  else if (cmd == "/air") {
+    String airMsg = "💨 <b>Air Quality (CO₂)</b>: " + String(currentPPM, 0) + " ppm";
+    if (currentPPM < 800) {
+      airMsg += "\n✅ Good air quality";
+    } else if (currentPPM < 1400) {
+      airMsg += "\n⚠️ Moderate - consider ventilation";
+    } else {
+      airMsg += "\n🚨 Poor - ventilate now!";
+    }
+    sendTelegramMessage(airMsg);
+  }
+  // Unknown commands get a friendly response
+  else if (cmd.length() > 0 && !cmd.startsWith("/")) {
+    // Ignore regular text messages
+  }
+  else if (cmd.length() > 0) {
+    String unknownMsg = "❓ Unknown command. Send /help for available commands.";
+    sendTelegramMessage(unknownMsg);
+  }
 }
 
 String urlencode(const String& str) {

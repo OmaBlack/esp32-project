@@ -1,0 +1,47 @@
+```
+# Arduino build artifacts
+*.hex
+*.bin
+*.elf
+*.map
+*.d
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+
+# Build directories
+build/
+dist/
+output/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs and temp files
+*.log
+*.tmp
+*.temp
+
+# Environment
+.env
+.env.local
+*.env.*
+
+# Dependencies
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# OS files
+.DS_Store
+Thumbs.db
+```
