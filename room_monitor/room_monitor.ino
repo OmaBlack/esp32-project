@@ -1,5 +1,5 @@
 /*
- * ROOM MONITOR – PHASE 1 COMPLETE VERSION
+ * ROOM MONITOR – PHASE 1 COMPLETE VERSION + HC-SR04 (PRESENCE DETECTION)
  * 
  * All improvements integrated:
  * - LittleFS for HTML
@@ -7,25 +7,15 @@
  * - Gas sensor calibration (automatic + manual)
  * - OpenWeather fetch on ESP32 (API key kept private)
  * - MQTT publishing 
- * - Telegram push notifications (gas spike, temp spike, daily weather)
+ * - Telegram push notifications (gas spike, temp spike, daily weather, presence)
+ * - TELEGRAM BOT POLLING (Send /status to check system)
  * - OTA updates with password
  * - Hardware watchdog (ESP32 core 3.x compatible)
  * - Full rich dashboard UI
+ * - HC-SR04 Ultrasonic Sensor for presence detection with master toggle
+ * - SENSOR ONLINE/OFFLINE HEALTH CHECKS
  */
  
-/*
- * ROOM MONITOR – PHASE 2 PLAN
- * 
- * All improvements :
- * - Switch temperature to BME280 for more accurate temperature/humidity and barometric pressure
- * - Add  BH1750 light sensor to monitor ambient brightness
- * - Add PIR motion sensor to detect presence and adjust logging intervals
- * - Add Water lever Sensor as early warning alert so I don't flood my apartment again
- * - MQTT publishing (optional)
- */
- 
- 
-
 // ========== DEBUG SWITCH ==========
 #define DEBUG_SERIAL 1   // comment out to disable Serial prints
 
@@ -51,9 +41,11 @@ WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 
 // ========== PIN DEFS ==========
-const uint8_t DHT_PIN = 4;
+const uint8_t DHT_PIN = 32;
 const uint8_t MQ_AO_PIN = 34;
 const uint8_t ONBOARD_LED = 2;
+const uint8_t TRIG_PIN = 5;   // HC-SR04 Trigger
+const uint8_t ECHO_PIN = 18;  // HC-SR04 Echo
 
 // ========== DHT ==========
 #define DHTTYPE DHT22
@@ -88,8 +80,11 @@ String chatId = "";
 bool notifyGasSpike = true;
 bool notifyTempSpike = true;
 bool notifyDailyWeather = true;
+bool presenceEnabled = true;       // Master toggle for HC-SR04
+bool notifyPresence = false;       // Toggle for Telegram presence push
 float tempSpikeThreshold = 5.0;    // °C/min
 float tempHighLimit = 35.0;        // absolute °C
+float presenceDistThr = 100.0;     // cm (Trigger if distance is LESS than this)
 int dailyWeatherHour = 8;          // 0-23
 
 // ========== GAS SENSOR ==========
@@ -102,13 +97,20 @@ unsigned long calibrationStartTime = 0;
 float calibrationRsSum = 0.0;
 int calibrationSampleCount = 0;
 
-// ========== SENSOR VALUES ==========
+// ========== SENSOR VALUES & HEALTH ==========
 float currentTemp = 25.0;
 float currentHum = 50.0;
 float currentPPM = 0.0;
+float currentDistance = 0.0; 
 float prevAQ = 0.0;
 float aqRateOfChange = 0;
+
+bool dhtOnline = false;
+bool mqOnline = false;
+bool hcOnline = false;
+
 bool rapidRiseAlarm = false;
+bool presenceAlarm = false;
 const float ROC_THRESHOLD = 50.0;
 const int HYSTERESIS_COUNT = 3;
 int alarmClearCounter = 0;
@@ -144,20 +146,24 @@ WiFiState wifiState = DISCONNECTED;
 unsigned long previousWiFiRetryMillis = 0;
 int wifiRetryCount = 0;
 
-// ========== TIMING ==========
+// ========== TIMING & TELEGRAM POLLING ==========
 const unsigned long SAMPLE_INTERVAL = 2000;
 const unsigned long LOGGING_INTERVAL = 60000;
 const unsigned long MQTT_INTERVAL = 30000;
 const unsigned long WEATHER_INTERVAL = 600000; // 10 min
 const unsigned long MQTT_RETRY_INTERVAL = 30000;
 const unsigned long TEMP_ALERT_COOLDOWN = 15UL * 60UL * 1000UL;
-const uint16_t DASHBOARD_VERSION = 2;
+const unsigned long PRESENCE_COOLDOWN = 60000; // 1 min cooldown for presence alerts
+const unsigned long TELEGRAM_POLL_INTERVAL = 5000; // Poll for commands every 5s
+const uint16_t DASHBOARD_VERSION = 7; // Incremented for Sensor Health UI Update
 
 unsigned long previousSampleMillis = 0;
 unsigned long previousLogMillis = 0;
 unsigned long previousMqttMillis = 0;
 unsigned long previousWeatherMillis = 0;
 unsigned long previousMqttRetryMillis = 0;
+unsigned long previousTelegramPollMillis = 0;
+long telegramLastUpdateId = 0;
 
 // ========== NTP ==========
 bool timeSynced = false;
@@ -165,6 +171,7 @@ bool timeSynced = false;
 // ========== TELEGRAM ALARM COOLDOWN ==========
 unsigned long lastGasAlarmSent = 0;
 unsigned long lastTempAlarmSent = 0;
+unsigned long lastPresenceAlarmSent = 0;
 int lastDailyWeatherAttemptDay = -1;
 
 // ========== OTA PASSWORD ==========
@@ -188,6 +195,7 @@ bool requireAuth();
 void startSetupAP();
 void calibrateSensor();
 bool sendTelegramMessage(const String& message);
+void pollTelegram();
 String urlencode(const String& str);
 void fetchWeather();
 void handleRoot();
@@ -206,7 +214,7 @@ void handleFetchWeather();
 void handleUpdate();
 void handleUpdateUpload();
 void reconnectMQTT();
-void publishMQTT(float t, float h, float aq);
+void publishMQTT(float t, float h, float aq, float d);
 bool initLittleFS();
 void writeDefaultHTML();
 String formatTime(time_t t);
@@ -226,6 +234,9 @@ void setup() {
 
   pinMode(ONBOARD_LED, OUTPUT);
   pinMode(MQ_AO_PIN, INPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  
   analogReadResolution(12);
   dht.begin();
 
@@ -278,6 +289,11 @@ void setup() {
   notifyGasSpike = preferences.getBool("notifyGas", true);
   notifyTempSpike = preferences.getBool("notifyTemp", true);
   notifyDailyWeather = preferences.getBool("notifyDaily", true);
+  
+  presenceEnabled = preferences.getBool("presEn", true);
+  notifyPresence = preferences.getBool("notifyPres", false);
+  presenceDistThr = preferences.getFloat("presDist", 100.0);
+  
   tempSpikeThreshold = preferences.getFloat("tempSpikeThr", 5.0);
   tempHighLimit = preferences.getFloat("tempHighLimit", 35.0);
   dailyWeatherHour = preferences.getInt("dailyWeatherHour", 8);
@@ -295,7 +311,7 @@ void setup() {
     DEBUG_PRINTLN("AP mode started (no SSID)");
   }
 
-  // Nigeria / West Africa Time. Change this POSIX TZ string if deployed elsewhere.
+  // Nigeria / West Africa Time
   configTzTime("WAT-1", "pool.ntp.org", "time.nist.gov");
   DEBUG_PRINTLN("NTP started");
 
@@ -344,7 +360,6 @@ void setup() {
   isCalibrated = false;
   DEBUG_PRINTLN("Sensor warm-up started (3 min)");
 
-  // initial weather fetch
   if (apiKey != "" && city != "") {
     fetchWeather();
     previousWeatherMillis = millis();
@@ -394,7 +409,6 @@ void loop() {
       }
       break;
     case AP_MODE:
-      // Keep the configuration AP available, but periodically try the saved STA network.
       if (ssid != "" && now - previousWiFiRetryMillis > 30000) {
         previousWiFiRetryMillis = now;
         WiFi.begin(ssid.c_str(), password.c_str());
@@ -435,51 +449,86 @@ void loop() {
     // Read DHT
     float h = dht.readHumidity();
     float t = dht.readTemperature();
-    if (!isnan(t)) currentTemp = t + tempOffset;
-    if (!isnan(h)) currentHum = h;
+    dhtOnline = (!isnan(t) && !isnan(h));
+    if (dhtOnline) {
+      currentTemp = t + tempOffset;
+      currentHum = h;
+    }
+
+    // Read HC-SR04 (Ultrasonic Distance) ONLY if enabled
+    if (presenceEnabled) {
+      digitalWrite(TRIG_PIN, LOW);
+      delayMicroseconds(2);
+      digitalWrite(TRIG_PIN, HIGH);
+      delayMicroseconds(10);
+      digitalWrite(TRIG_PIN, LOW);
+      long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30ms timeout
+      
+      hcOnline = (duration > 0);
+      if (hcOnline) {
+        currentDistance = (duration * 0.0343) / 2.0;
+        // Check Presence Threshold 
+        if (currentDistance > 0.0 && currentDistance <= presenceDistThr) {
+          presenceAlarm = true;
+        } else {
+          presenceAlarm = false;
+        }
+      } else {
+        currentDistance = 0.0;
+        presenceAlarm = false;
+      }
+    } else {
+      hcOnline = false;
+      currentDistance = 0.0;
+      presenceAlarm = false;
+    }
 
     // Read gas
     int rawGas = analogRead(MQ_AO_PIN);
-    currentPPM = calculateCO2PPM(rawGas, currentTemp, currentHum);
+    mqOnline = (rawGas >= 5 && rawGas <= 4090); // Health check bounds
+    
+    if (mqOnline) {
+      currentPPM = calculateCO2PPM(rawGas, currentTemp, currentHum);
 
-    // Calibration logic
-    if (!isCalibrated) {
-      if (now - calibrationStartTime < CALIBRATION_WARMUP_MS) {
-        calibrationRsSum += currentRs;
-        calibrationSampleCount++;
-      } else {
-        if (calibrationSampleCount > 0) {
-          float avgRs = calibrationRsSum / calibrationSampleCount;
-          currentR0 = avgRs / 3.6;   // typical clean air ratio for MQ-135
-          if (currentR0 < 1.0) currentR0 = 275.0;
-        }
-        isCalibrated = true;
-        prevAQ = currentPPM; // avoid treating calibration completion as a gas spike
-        DEBUG_PRINT("Calibration done. R0 = "); DEBUG_PRINTLN(currentR0);
-      }
-    } else {
-      // Alarm detection
-      float diff = currentPPM - prevAQ;
-      aqRateOfChange = diff / (SAMPLE_INTERVAL / 60000.0);
-      if (!rapidRiseAlarm) {
-        if (aqRateOfChange > ROC_THRESHOLD) {
-          rapidRiseAlarm = true;
-          alarmClearCounter = 0;
-          if (ledEnabled) digitalWrite(ONBOARD_LED, HIGH);
+      // Calibration logic
+      if (!isCalibrated) {
+        if (now - calibrationStartTime < CALIBRATION_WARMUP_MS) {
+          calibrationRsSum += currentRs;
+          calibrationSampleCount++;
+        } else {
+          if (calibrationSampleCount > 0) {
+            float avgRs = calibrationRsSum / calibrationSampleCount;
+            currentR0 = avgRs / 3.6;   
+            if (currentR0 < 1.0) currentR0 = 275.0;
+          }
+          isCalibrated = true;
+          prevAQ = currentPPM; 
+          DEBUG_PRINT("Calibration done. R0 = "); DEBUG_PRINTLN(currentR0);
         }
       } else {
-        // Clear only after several genuinely calm readings, not merely after time passes.
-        if (aqRateOfChange < (ROC_THRESHOLD * 0.5f)) {
-          alarmClearCounter++;
-          if (alarmClearCounter > HYSTERESIS_COUNT) {
-            rapidRiseAlarm = false;
-            if (ledEnabled) digitalWrite(ONBOARD_LED, LOW);
+        // Alarm detection
+        float diff = currentPPM - prevAQ;
+        aqRateOfChange = diff / (SAMPLE_INTERVAL / 60000.0);
+        if (!rapidRiseAlarm) {
+          if (aqRateOfChange > ROC_THRESHOLD) {
+            rapidRiseAlarm = true;
+            alarmClearCounter = 0;
+            if (ledEnabled) digitalWrite(ONBOARD_LED, HIGH);
           }
         } else {
-          alarmClearCounter = 0;
+          // Clear only after several genuinely calm readings
+          if (aqRateOfChange < (ROC_THRESHOLD * 0.5f)) {
+            alarmClearCounter++;
+            if (alarmClearCounter > HYSTERESIS_COUNT) {
+              rapidRiseAlarm = false;
+              if (ledEnabled) digitalWrite(ONBOARD_LED, LOW);
+            }
+          } else {
+            alarmClearCounter = 0;
+          }
         }
+        prevAQ = currentPPM;
       }
-      prevAQ = currentPPM;
     }
 
     // Save to live buffer
@@ -505,7 +554,7 @@ void loop() {
   if (mqttEnabled && wifiState == CONNECTED && (now - previousMqttMillis > MQTT_INTERVAL)) {
     previousMqttMillis = now;
     if (mqttClient.connected()) {
-      publishMQTT(currentTemp, currentHum, currentPPM);
+      publishMQTT(currentTemp, currentHum, currentPPM, currentDistance);
     }
   }
 
@@ -516,23 +565,40 @@ void loop() {
       fetchWeather();
     }
   }
+  
+  // ---- Telegram Incoming Command Polling (every 5s) ----
+  if (telegramEnabled && wifiState == CONNECTED && timeSynced) {
+    if (now - previousTelegramPollMillis >= TELEGRAM_POLL_INTERVAL) {
+      previousTelegramPollMillis = now;
+      pollTelegram();
+    }
+  }
 
-  // ---- Telegram notifications ----
+  // ---- Telegram Alert Notifications ----
   if (telegramEnabled && wifiState == CONNECTED && timeSynced) {
     // Gas spike
-    if (notifyGasSpike && rapidRiseAlarm) {
-      if (now - lastGasAlarmSent > 60000) { // at most once per minute
+    if (mqOnline && notifyGasSpike && rapidRiseAlarm) {
+      if (now - lastGasAlarmSent > 60000) { 
         String msg = "🚨 <b>Gas Spike Detected!</b>\n";
         msg += "CO₂: " + String(currentPPM, 0) + " ppm\n";
         msg += "Rate: " + String(aqRateOfChange, 1) + " ppm/min";
-        // Rate-limit attempts too, so an unavailable Telegram API cannot be hammered.
         lastGasAlarmSent = now;
         sendTelegramMessage(msg);
       }
     }
+    
+    // Presence Alert
+    if (hcOnline && presenceEnabled && notifyPresence && presenceAlarm) {
+      if (now - lastPresenceAlarmSent >= PRESENCE_COOLDOWN) { 
+        String msg = "🚶 <b>Presence Detected!</b>\n";
+        msg += "Distance: " + String(currentDistance, 1) + " cm\n";
+        msg += "Threshold: " + String(presenceDistThr, 1) + " cm";
+        if (sendTelegramMessage(msg)) lastPresenceAlarmSent = now;
+      }
+    }
 
     // Temperature spike (checked every minute)
-    if (notifyTempSpike) {
+    if (dhtOnline && notifyTempSpike) {
       static float lastTemp = currentTemp;
       static unsigned long lastTempCheck = millis();
       if (now - lastTempCheck >= 60000) {
@@ -560,7 +626,8 @@ void loop() {
         if (lastDailyWeatherAttemptDay != timeinfo->tm_mday) {
           lastDailyWeatherAttemptDay = timeinfo->tm_mday;
           String msg = "☀️ <b>Daily Weather Summary</b>\n";
-          msg += "Indoor: " + String(currentTemp, 1) + "°C, " + String(currentHum, 1) + "% RH, CO₂: " + String(currentPPM, 0) + " ppm\n";
+          msg += "Indoor: " + (dhtOnline ? String(currentTemp, 1) + "°C, " + String(currentHum, 1) + "% RH, " : "Temp/Hum Offline, ");
+          msg += "CO₂: " + (mqOnline ? String(currentPPM, 0) + " ppm\n" : "Offline\n");
           if (outdoorTemp != "--") {
             msg += "Outdoor: " + outdoorTemp + "°C, " + outdoorCondition;
           } else {
@@ -578,12 +645,12 @@ float calculateCO2PPM(int rawADC, float temp, float hum) {
   if (rawADC < 10) {
     DEBUG_PRINTLN("MQ-135: very low ADC reading; reporting live estimate.");
   }
-  if (rawADC < 1) rawADC = 1; // protect the calculation without substituting a fake ppm value
+  if (rawADC < 1) rawADC = 1; 
   float espVoltage = (rawADC / 4095.0) * 3.3;
   if (espVoltage < 0.01) espVoltage = 0.01;
   float trueSensorVoltage = espVoltage * 1.5;   // divider 1.5x
   currentRs = ((5.0 - trueSensorVoltage) * RL_VAL) / trueSensorVoltage;
-  // compensation
+  
   float compFactor = 1.0;
   if (temp > -20 && hum > 0 && temp < 80) {
     compFactor = 1.0 + 0.015 * (temp - 20.0) + 0.005 * (hum - 33.0);
@@ -591,6 +658,7 @@ float calculateCO2PPM(int rawADC, float temp, float hum) {
   float compRs = currentRs / compFactor;
   float ratio = compRs / currentR0;
   float ppm = 110.47 * pow(ratio, -2.862);
+  
   if (isnan(ppm) || isinf(ppm) || ppm < 0.0) ppm = 0.0;
   if (ppm > 5000.0) ppm = 5000.0;
   return ppm;
@@ -650,7 +718,7 @@ void calibrateSensor() {
   DEBUG_PRINTLN("Calibration restarted");
 }
 
-// ========== TELEGRAM ==========
+// ========== TELEGRAM SEND & POLL ==========
 bool sendTelegramMessage(const String& message) {
   if (!telegramEnabled || botToken == "" || chatId == "") return false;
   HTTPClient http;
@@ -667,6 +735,64 @@ bool sendTelegramMessage(const String& message) {
   return (httpCode == 200);
 }
 
+void pollTelegram() {
+  if (!telegramEnabled || botToken == "" || chatId == "") return;
+  HTTPClient http;
+  String url = "https://api.telegram.org/bot" + botToken + "/getUpdates?limit=1&offset=" + String(telegramLastUpdateId + 1);
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
+  http.begin(url);
+  esp_task_wdt_reset();
+  int httpCode = http.GET();
+  esp_task_wdt_reset();
+  
+  if (httpCode == 200) {
+    String payload = http.getString();
+    
+    // Parse update_id
+    int updateIdx = payload.indexOf("\"update_id\":");
+    if (updateIdx > 0) {
+      int start = updateIdx + 12;
+      int end = payload.indexOf(",", start);
+      if (end < 0) end = payload.indexOf("}", start);
+      long currentUpdateId = payload.substring(start, end).toInt();
+
+      // Check for chat id to ensure security
+      int chatIdx = payload.indexOf("\"chat\":{\"id\":");
+      if (chatIdx > 0) {
+         int cStart = chatIdx + 13;
+         int cEnd = payload.indexOf(",", cStart);
+         String msgChatId = payload.substring(cStart, cEnd);
+
+         // Extract message text
+         int textIdx = payload.indexOf("\"text\":\"");
+         if (textIdx > 0) {
+           int tStart = textIdx + 8;
+           int tEnd = payload.indexOf("\"", tStart);
+           String text = payload.substring(tStart, tEnd);
+
+           // Process "/status" command if it is from the correct owner
+           if (msgChatId == chatId && text.startsWith("/status")) {
+              String msg = "📊 <b>System Status</b>\n";
+              msg += "🌡️ Temp: " + String(dhtOnline ? String(currentTemp, 1) + "°C" : "Offline") + "\n";
+              msg += "💧 Hum: " + String(dhtOnline ? String(currentHum, 1) + "%" : "Offline") + "\n";
+              msg += "🌬️ CO₂ eq: " + String(mqOnline ? String(currentPPM, 0) + " ppm" : "Offline") + "\n";
+              if (presenceEnabled) {
+                 msg += "📏 Dist: " + String(hcOnline ? String(currentDistance, 1) + " cm" : "Offline / Timeout") + "\n";
+              } else {
+                 msg += "📏 Dist: Disabled\n";
+              }
+              if (outdoorTemp != "--") msg += "🌍 Out: " + outdoorTemp + "°C, " + outdoorCondition;
+              sendTelegramMessage(msg);
+           }
+         }
+      }
+      telegramLastUpdateId = currentUpdateId; 
+    }
+  }
+  http.end();
+}
+
 String urlencode(const String& str) {
   const char* hex = "0123456789ABCDEF";
   String encoded;
@@ -679,7 +805,7 @@ String urlencode(const String& str) {
   return encoded;
 }
 
-// ========== OPENWEATHER FETCH (ESP32 side) ==========
+// ========== OPENWEATHER FETCH ==========
 void fetchWeather() {
   if (apiKey == "" || city == "") return;
   if (WiFi.status() != WL_CONNECTED) return;
@@ -693,7 +819,6 @@ void fetchWeather() {
   esp_task_wdt_reset();
   if (code == 200) {
     String payload = http.getString();
-    // simple manual parse
     int idxTemp = payload.indexOf("\"temp\":");
     if (idxTemp > 0) {
       int start = payload.indexOf(":", idxTemp) + 1;
@@ -732,7 +857,7 @@ void writeDefaultHTML() {
     return;
   }
 
-  // ----- FULL DASHBOARD HTML (weather fetched from ESP) -----
+  // ----- FULL DASHBOARD HTML -----
   const char* html = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
@@ -764,11 +889,12 @@ void writeDefaultHTML() {
     .label { font-size: 0.75rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }
     .value { font-size: 2.25rem; font-weight: 800; margin: 0.5rem 0; line-height: 1; }
     .unit { font-size: 1rem; color: var(--muted); font-weight: 500; }
-    .sub-val { font-size: 0.85rem; color: var(--muted); margin-top: 5px; }
+    .sub-val { font-size: 0.85rem; color: var(--muted); margin-top: 5px; transition: color 0.3s;}
     
     .badge { display: inline-block; padding: 4px 8px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
     .bg-green { background: #dcfce7; color: #166534; }
     .bg-red { background: #fee2e2; color: #991b1b; }
+    .bg-yellow { background: #fef3c7; color: #b45309; }
     
     canvas { width: 100%; height: 260px; display: block; }
     
@@ -797,7 +923,7 @@ void writeDefaultHTML() {
   <div class="container">
     <div class="header">
       <div class="header-copy"><h1>Room Monitor</h1><p>Indoor comfort and gas-trend monitoring</p></div>
-      <div class="status-row"><div id="sensorBadge" class="badge bg-green">Sensor: --</div><div id="wifiBadge" class="badge bg-green">WiFi: --</div></div>
+      <div class="status-row"><div id="sensorBadge" class="badge bg-green">Sensors: Active</div><div id="wifiBadge" class="badge bg-green">WiFi: --</div></div>
     </div>
 
     <div class="tabs">
@@ -824,6 +950,14 @@ void writeDefaultHTML() {
           <div class="value" id="valWeather">--<span class="unit">°C</span></div>
           <div class="sub-val" id="condWeather" style="text-transform: capitalize;">Waiting for data...</div>
         </div>
+        
+        <div class="card">
+          <div class="label">🚶 Presence / Distance</div>
+          <div class="value" id="valDist">--<span class="unit">cm</span></div>
+          <div class="sub-val" id="recDist">HC-SR04 Ultrasonic</div>
+          <div id="distAlarmBadge" style="display:none; position:absolute; top:12px; right:12px;" class="badge bg-yellow">PRESENCE</div>
+        </div>
+        
         <div class="card clickable" id="aqCard" onclick="openGasModal()">
           <div class="label">🌬️ Gas Trend (MQ-135)</div>
           <div class="value" id="valAQ">--<span class="unit">ppm</span></div>
@@ -900,8 +1034,9 @@ void writeDefaultHTML() {
       <br>
       <div class="card">
         <h3>📱 Telegram Notifications</h3>
+        <p class="hint">Send <b>/status</b> to the bot at any time to receive instant sensor readings.</p>
         <form action="/saveTelegram" method="POST">
-          <label>Enable Telegram</label>
+          <label>Enable Telegram Alerts & Bot Polling</label>
           <select name="telegramEn" id="setTelegramEn">
             <option value="0">Disabled</option>
             <option value="1">Enabled</option>
@@ -909,6 +1044,18 @@ void writeDefaultHTML() {
           <label>Bot Token</label><input type="password" name="botToken" id="setBotToken" placeholder="Leave blank to keep saved token">
           <label>Chat ID</label><input type="text" name="chatId" id="setChatId" placeholder="123456789">
           <hr>
+          
+          <label>Enable Presence Detection (Turns on/off HC-SR04 entirely)</label>
+          <select name="presEn" id="setPresEn"><option value="0">No</option><option value="1">Yes</option></select>
+          
+          <label>Push Telegram Alert for Presence</label>
+          <select name="notifyPresence" id="setNotifyPresence"><option value="0">No</option><option value="1">Yes</option></select>
+          
+          <label>Presence Detection Distance (cm) - Triggers when object is closer than this</label>
+          <input type="number" step="0.5" name="presenceDist" id="setPresenceDist">
+          
+          <hr>
+          
           <label>Notify Gas Spike</label>
           <select name="notifyGas" id="setNotifyGas"><option value="0">No</option><option value="1">Yes</option></select>
           <label>Notify Temp Spike</label>
@@ -1001,7 +1148,7 @@ void writeDefaultHTML() {
       const res = await fetch('/fetchWeather', {method:'POST'});
       const data = await res.json();
       alert(data.status);
-      updateDash(); // refresh display
+      updateDash(); 
     }
 
     // Intercept OTA form
@@ -1030,6 +1177,11 @@ void writeDefaultHTML() {
         document.getElementById('setTelegramEn').value = d.telegramEn ? '1' : '0';
         document.getElementById('setBotToken').placeholder = d.hasBotToken ? 'Saved — leave blank to keep' : '123456:ABC-DEF...';
         document.getElementById('setChatId').value = d.chatId || '';
+        
+        document.getElementById('setPresEn').value = d.presEn ? '1' : '0';
+        document.getElementById('setNotifyPresence').value = d.notifyPresence ? '1' : '0';
+        document.getElementById('setPresenceDist').value = d.presenceDist || 100.0;
+        
         document.getElementById('setNotifyGas').value = d.notifyGas ? '1' : '0';
         document.getElementById('setNotifyTemp').value = d.notifyTemp ? '1' : '0';
         document.getElementById('setNotifyDaily').value = d.notifyDaily ? '1' : '0';
@@ -1045,23 +1197,69 @@ void writeDefaultHTML() {
         const res = await fetch('/data');
         const d = await res.json();
         
-        // Indoor
         const last = d.current;
-        document.getElementById('valTemp').innerHTML = last.t + '<span class="unit">°C</span>';
-        document.getElementById('valHum').innerHTML = last.h + '<span class="unit">%</span>';
-        document.getElementById('valAQ').innerHTML = last.a + '<span class="unit">ppm</span>';
+        const s = d.sensors;
+
+        // Temp & Hum Status check
+        if (s.dht) {
+            document.getElementById('valTemp').innerHTML = last.t + '<span class="unit">°C</span>';
+            document.getElementById('valHum').innerHTML = last.h + '<span class="unit">%</span>';
+            document.getElementById('recTemp').innerText = 'Active';
+            document.getElementById('recTemp').style.color = 'var(--muted)';
+            document.getElementById('recHum').innerText = 'Relative';
+            document.getElementById('recHum').style.color = 'var(--muted)';
+        } else {
+            document.getElementById('valTemp').innerHTML = '--<span class="unit">°C</span>';
+            document.getElementById('valHum').innerHTML = '--<span class="unit">%</span>';
+            document.getElementById('recTemp').innerText = 'Offline / Error';
+            document.getElementById('recTemp').style.color = 'var(--red)';
+            document.getElementById('recHum').innerText = 'Offline / Error';
+            document.getElementById('recHum').style.color = 'var(--red)';
+        }
+        
+        // Presence / Distance check
+        if (!d.presEn) {
+            document.getElementById('valDist').innerHTML = '--<span class="unit">cm</span>';
+            document.getElementById('recDist').innerText = 'Disabled in Settings';
+            document.getElementById('recDist').style.color = 'var(--muted)';
+        } else if (s.hc) {
+            document.getElementById('valDist').innerHTML = last.d + '<span class="unit">cm</span>'; 
+            document.getElementById('recDist').innerText = 'HC-SR04 Ultrasonic';
+            document.getElementById('recDist').style.color = 'var(--muted)';
+        } else {
+            document.getElementById('valDist').innerHTML = '--<span class="unit">cm</span>';
+            document.getElementById('recDist').innerText = 'Timeout / Offline';
+            document.getElementById('recDist').style.color = 'var(--red)';
+        }
+
+        // Gas check
+        const aqEl = document.getElementById('aqStatus');
+        if (s.mq) {
+            document.getElementById('valAQ').innerHTML = last.a + '<span class="unit">ppm</span>';
+            if (!d.calibrated) { aqEl.innerText = "Calibrating Sensor (Warmup)..."; aqEl.style.color = "var(--blue)"; }
+            else if (last.a < 600) { aqEl.innerText = "Good Air Quality"; aqEl.style.color = "var(--green)"; }
+            else if (last.a < 1200) { aqEl.innerText = "Moderate Ventilation Needed"; aqEl.style.color = "var(--yellow)"; }
+            else { aqEl.innerText = "Poor - Ventilate Room!"; aqEl.style.color = "var(--red)"; }
+        } else {
+            document.getElementById('valAQ').innerHTML = '--<span class="unit">ppm</span>';
+            aqEl.innerText = "Offline / Error";
+            aqEl.style.color = "var(--red)";
+        }
         
         const badge = document.getElementById('alarmBadge');
         badge.style.display = last.alarm ? 'inline-block' : 'none';
+        
+        const pBadge = document.getElementById('distAlarmBadge');
+        if (pBadge) pBadge.style.display = last.pAlarm ? 'inline-block' : 'none';
+        
         const sensorBadge = document.getElementById('sensorBadge');
-        sensorBadge.innerText = d.calibrated ? 'Sensor: Ready' : 'Sensor: Calibrating';
-        sensorBadge.className = 'badge ' + (d.calibrated ? 'bg-green' : 'bg-red');
-
-        const aqEl = document.getElementById('aqStatus');
-        if(!d.calibrated) { aqEl.innerText = "Calibrating Sensor (Warmup)..."; aqEl.style.color = "#3b82f6"; }
-        else if (last.a < 600) { aqEl.innerText = "Good Air Quality"; aqEl.style.color = "#10b981"; }
-        else if (last.a < 1200) { aqEl.innerText = "Moderate Ventilation Needed"; aqEl.style.color = "#f59e0b"; }
-        else { aqEl.innerText = "Poor - Ventilate Room!"; aqEl.style.color = "#ef4444"; }
+        if (s.dht && s.mq && (s.hc || !d.presEn)) {
+             sensorBadge.innerText = d.calibrated ? 'Sensors: Active' : 'Sensors: Calibrating';
+             sensorBadge.className = 'badge ' + (d.calibrated ? 'bg-green' : 'bg-yellow');
+        } else {
+             sensorBadge.innerText = 'Sensors: Fault';
+             sensorBadge.className = 'badge bg-red';
+        }
 
         // Outdoor (from ESP)
         document.getElementById('valWeather').innerHTML = (d.outdoor.temp !== '--') ? d.outdoor.temp + '<span class="unit">°C</span>' : '--<span class="unit">°C</span>';
@@ -1081,7 +1279,7 @@ void writeDefaultHTML() {
       document.body.innerHTML = await res.text();
     }
 
-    // ----- Graph drawing (unchanged from original) -----
+    // ----- Graph drawing -----
     function drawGraph(history, canvasId, intervalMs) {
       const canvas = document.getElementById(canvasId);
       const ctx = canvas.getContext('2d');
@@ -1235,7 +1433,13 @@ void handleData() {
   String json = "{";
   json.reserve(4096);
   json += "\"calibrated\":" + String(isCalibrated ? "true" : "false") + ",";
-  json += "\"current\":{\"t\":" + String(currentTemp,1) + ",\"h\":" + String(currentHum,1) + ",\"a\":" + String(currentPPM,1) + ",\"alarm\":" + String(rapidRiseAlarm?"true":"false") + "},";
+  json += "\"presEn\":" + String(presenceEnabled ? "true" : "false") + ",";
+  
+  // Appending Sensor Health values
+  json += "\"sensors\":{\"dht\":" + String(dhtOnline?"true":"false") + ",\"mq\":" + String(mqOnline?"true":"false") + ",\"hc\":" + String(hcOnline?"true":"false") + "},";
+  
+  json += "\"current\":{\"t\":" + String(currentTemp,1) + ",\"h\":" + String(currentHum,1) + ",\"a\":" + String(currentPPM,1) + ",\"d\":" + String(currentDistance,1) + ",\"alarm\":" + String(rapidRiseAlarm?"true":"false") + ",\"pAlarm\":" + String(presenceAlarm?"true":"false") + "},";
+  
   // live history
   json += "\"history\":{\"temp\":[";
   int cnt = min(liveCount, LIVE_SIZE);
@@ -1265,7 +1469,6 @@ void handleData() {
   server.send(200, "application/json", json);
 }
 
-// One reading per minute, retained in RAM for up to 24 hours.
 void handleTrends() {
   if (!requireAuth()) return;
   String json;
@@ -1296,7 +1499,6 @@ void handleTrends() {
 void handleGetConfig() {
   if (!requireAuth()) return;
   String json = "{";
-  // Never return passwords, API keys, or bot tokens to the browser.
   json += "\"ssid\":\"" + jsonEscape(ssid) + "\",";
   json += "\"hasApiKey\":" + String(apiKey != "" ? "true" : "false") + ",";
   json += "\"city\":\"" + jsonEscape(city) + "\",";
@@ -1311,6 +1513,11 @@ void handleGetConfig() {
   json += "\"telegramEn\":" + String(telegramEnabled ? 1 : 0) + ",";
   json += "\"hasBotToken\":" + String(botToken != "" ? "true" : "false") + ",";
   json += "\"chatId\":\"" + jsonEscape(chatId) + "\",";
+  
+  json += "\"presEn\":" + String(presenceEnabled ? 1 : 0) + ",";
+  json += "\"notifyPresence\":" + String(notifyPresence ? 1 : 0) + ",";
+  json += "\"presenceDist\":" + String(presenceDistThr) + ",";
+  
   json += "\"notifyGas\":" + String(notifyGasSpike ? 1 : 0) + ",";
   json += "\"notifyTemp\":" + String(notifyTempSpike ? 1 : 0) + ",";
   json += "\"notifyDaily\":" + String(notifyDailyWeather ? 1 : 0) + ",";
@@ -1383,6 +1590,11 @@ void handleSaveTelegram() {
   if (server.hasArg("telegramEn")) preferences.putBool("telegramEn", server.arg("telegramEn") == "1");
   if (server.hasArg("botToken") && server.arg("botToken") != "") preferences.putString("botToken", limitedArg("botToken", 128, false));
   if (server.hasArg("chatId")) preferences.putString("chatId", limitedArg("chatId", 32));
+  
+  if (server.hasArg("presEn")) preferences.putBool("presEn", server.arg("presEn") == "1");
+  if (server.hasArg("notifyPresence")) preferences.putBool("notifyPres", server.arg("notifyPresence") == "1");
+  if (server.hasArg("presenceDist")) preferences.putFloat("presDist", constrain(server.arg("presenceDist").toFloat(), 1.0f, 400.0f));
+  
   if (server.hasArg("notifyGas")) preferences.putBool("notifyGas", server.arg("notifyGas") == "1");
   if (server.hasArg("notifyTemp")) preferences.putBool("notifyTemp", server.arg("notifyTemp") == "1");
   if (server.hasArg("notifyDaily")) preferences.putBool("notifyDaily", server.arg("notifyDaily") == "1");
@@ -1469,11 +1681,12 @@ void reconnectMQTT() {
   esp_task_wdt_reset();
 }
 
-void publishMQTT(float t, float h, float aq) {
+void publishMQTT(float t, float h, float aq, float d) {
   if (!mqttClient.connected()) return;
   mqttClient.publish((mqttTopic + "/temp").c_str(), String(t,1).c_str());
   mqttClient.publish((mqttTopic + "/hum").c_str(), String(h,1).c_str());
   mqttClient.publish((mqttTopic + "/co2").c_str(), String(aq,1).c_str());
+  mqttClient.publish((mqttTopic + "/dist").c_str(), String(d,1).c_str()); // HC-SR04 Published
   mqttClient.publish((mqttTopic + "/alarm").c_str(), rapidRiseAlarm ? "TRUE" : "FALSE");
 }
 
